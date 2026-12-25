@@ -499,6 +499,14 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_link_libraries(conversation_snapshot_test PRIVATE strata_engine)
     add_test(NAME conversation_snapshot_test COMMAND conversation_snapshot_test)
     set_tests_properties(conversation_snapshot_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND STRATA_ENABLE_CUDA AND NOT STRATA_HIP_GFX906)
+      add_test(NAME conversation_snapshot_test_restore_stage COMMAND conversation_snapshot_test)
+      set_tests_properties(conversation_snapshot_test_restore_stage PROPERTIES
+        ENVIRONMENT "STRATA_PARK_RESTORE_STAGE=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
+      add_test(NAME conversation_snapshot_test_restore_failure COMMAND conversation_snapshot_test --restore-stage-failure)
+      set_tests_properties(conversation_snapshot_test_restore_failure PROPERTIES
+        ENVIRONMENT "STRATA_PARK_RESTORE_STAGE=1;STRATA_TEST_COPY_FAIL_AT=5" SKIP_RETURN_CODE 77 TIMEOUT 120)
+    endif()
     # the same test with a GDN state over 1 MiB and the opt-in background checkpoint copy (STRATA_CKPT_ASYNC=1), alone and with
     # recent states kept in VRAM (STRATA_CKPT_VRAM_SLOTS): every checkpoint, capture and restore must give the same bytes
     add_test(NAME conversation_snapshot_test_ckpt_async COMMAND conversation_snapshot_test)

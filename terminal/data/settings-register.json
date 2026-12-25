@@ -59214,7 +59214,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 352,
+     "line": 353,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59227,7 +59227,9 @@
    "launch_files": [],
    "launch_sets": [],
    "launch_reads": [],
-   "doc_mentions": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1957"
+   ],
    "first_commit": "ad4c565e86",
    "first_date": "2026-11-22",
    "since": "v0.2.20",
@@ -59247,7 +59249,7 @@
    "reads": [
     {
      "file": "engine/src/core/conversation_snapshot.cpp",
-     "line": 344,
+     "line": 345,
      "backend": "cuda-hip",
      "fn": "getenv"
     }
@@ -59269,6 +59271,42 @@
    "status": "opt-in",
    "owner": "core/conversation",
    "note": "PR #6546: parallel host memcpy for conversation park/restore",
+   "retire_after": "",
+   "retired_in": ""
+  },
+  {
+   "name": "STRATA_PARK_RESTORE_STAGE",
+   "backends": [
+    "cuda"
+   ],
+   "reads": [
+    {
+     "file": "engine/src/core/conversation_snapshot.cpp",
+     "line": 476,
+     "backend": "cuda",
+     "fn": "getenv"
+    },
+    {
+     "file": "engine/src/core/conversation_snapshot_test.cpp",
+     "line": 609,
+     "backend": "cuda",
+     "fn": "getenv"
+    }
+   ],
+   "parse": "flag",
+   "default_state": "off",
+   "code_default": null,
+   "engine_sets": [],
+   "engine_defaults": [],
+   "launch_files": [],
+   "launch_sets": [],
+   "launch_reads": [],
+   "doc_mentions": [
+    "docs/DETAILS.md:1954"
+   ],
+   "status": "opt-in",
+   "owner": "core/conversation",
+   "note": "Linux CUDA. Restore large device K/V snapshot segments through two 4 MiB pinned host buffers, sharing the host copy workers. Keeps 8 MiB pinned after first use. Unset to disable.",
    "retire_after": "",
    "retired_in": ""
   },

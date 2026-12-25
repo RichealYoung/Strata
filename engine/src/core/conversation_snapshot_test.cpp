@@ -79,10 +79,10 @@ struct Fixture {
             cuda_check(cudaMalloc(&raw, n)); device.push_back(raw); p = static_cast<T*>(raw);
         }
     }
-    Fixture(int fmt, int mode, bool single_host = false) {
+    Fixture(int fmt, int mode, bool single_host = false, int pages = 24) {
         auto& st = state;
         st.kv_mode = mode; st.kv_int8 = fmt==kKvInt8; st.kv_q4 = fmt==kKvQ4; st.kv_hybrid = fmt==3;
-        st.n_pages = 24; st.n_slots = mode ? 4 : st.n_pages;
+        st.n_pages = pages; st.n_slots = mode ? 4 : st.n_pages;
         st.max_cells = st.n_pages * 4; st.idx_pooled_rows = mode==2 ? 2 : st.max_cells/4+2;
         const size_t per = fmt==kKvQ4 ? kv_q4_bytes_per_head((int)g.head_dim) : g.head_dim*((st.kv_int8 || st.kv_hybrid) ? 1:2);
         const size_t rows = st.max_cells*g.n_head_kv, slot_rows = st.n_slots*4*g.n_head_kv;
@@ -581,9 +581,48 @@ void full_session(int fmt, int mode, int experts) {
 }
 }
 
-int main() {
+int main(int argc, char** argv) {
+    (void) argc; (void) argv;
     int devices=0;
     if (cudaGetDeviceCount(&devices)!=cudaSuccess || !devices) return 77;
+#if defined(__linux__) && defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    if (argc == 2 && std::string(argv[1]) == "--restore-stage-failure") {
+        // Each 8 MiB array takes one save and two staged uploads. Copy 5 is the first V
+        // upload. A direct-only restore would finish after copy 4 and fail this test.
+        Fixture f(kKvF16, 0, false, 2048);
+        const auto cells = f.state.max_cells;
+        ConversationKv a, restored;
+        std::string err;
+        f.fill(13);
+        check(conversation_kv_save(a, f.state, f.g, cells, false, err), "save K/V without index");
+        f.fill(42);
+        check(!conversation_kv_restore(a, f.state, f.g, cells, false, err) &&
+              err.find("staged restore") != std::string::npos, "report a partial staged restore");
+        err.clear();
+        check(conversation_kv_restore(a, f.state, f.g, cells, false, err) &&
+              conversation_kv_save(restored, f.state, f.g, cells, false, err) && equal(a, restored),
+              "a subsequent full restore repairs the partial image");
+        return 0;
+    }
+    // Set the switch to 0 for direct copies or 1 for staging. Cross a 16 MiB segment, wrap
+    // the two halves and end on a short stripe. Vary the data to catch stale bytes.
+    if (std::getenv("STRATA_PARK_RESTORE_STAGE")) {
+        for (int fmt : {kKvF16, kKvInt8}) {
+            Fixture f(fmt, 0, false, 6657);
+            const auto cells = f.state.max_cells - 1;
+            std::string err;
+            for (int salt : {13, 177}) {
+                ConversationKv a, restored;
+                f.fill(salt);
+                check(conversation_kv_save(a, f.state, f.g, cells, true, err), "save long image");
+                f.fill(42);
+                check(conversation_kv_restore(a, f.state, f.g, cells, true, err), "restore long image");
+                check(conversation_kv_save(restored, f.state, f.g, cells, true, err) && equal(a, restored),
+                      "segmented device restore exact through the final page");
+            }
+        }
+    }
+#endif
     for (int fmt : std::array<int,4>{kKvF16,kKvInt8,kKvQ4,3}) for (int mode : {0,1,2}) {
         if (fmt==3 && mode!=0) continue;
         Fixture f(fmt,mode);

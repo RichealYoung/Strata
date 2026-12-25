@@ -21,6 +21,7 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <new>
 #include <thread>
 #include <vector>
 
@@ -369,7 +370,7 @@ public:
     explicit HostCopyPool(int total_threads) : n_workers_(std::max(0, total_threads - 1)) {
         workers_.reserve((size_t) n_workers_);
         for (int i = 0; i < n_workers_; ++i) {
-            workers_.emplace_back([this] {
+            auto worker = [this] {
                 conversation_detail::background_thread_placement();
                 uint64_t seen = 0;
                 for (;;) {
@@ -386,7 +387,14 @@ public:
                         cv_done_.notify_one();
                     }
                 }
-            });
+            };
+            try {
+                workers_.emplace_back(worker);
+            } catch (const std::exception&) {
+                // Thread creation or its allocation failed. Keep any joinable workers and the caller.
+                n_workers_ = i;
+                break;
+            }
         }
     }
 
@@ -438,9 +446,13 @@ private:
     std::vector<std::thread> workers_;
 };
 
+HostCopyPool& host_copy_pool() {
+    static HostCopyPool* pool = new HostCopyPool(park_copy_threads());
+    return *pool;
+}
+
 void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
     if (spans.empty()) return;
-    static HostCopyPool* pool = new HostCopyPool(park_copy_threads());
     constexpr size_t kChunk = (size_t) 4 << 20;   // 4 MiB sub-spans for even thread load balancing
     std::vector<HostCopySpan> chunks;
     chunks.reserve(spans.size() * 2);
@@ -453,7 +465,71 @@ void parallel_host_memcpy(const std::vector<HostCopySpan>& spans) {
             off += piece;
         }
     }
-    pool->run(chunks);
+    host_copy_pool().run(chunks);
+}
+
+// On a VRAM miss, overlap the next host fill with the previous upload. Keep transfer's
+// synchronous contract so that the caller can immediately reuse the source or read the K/V.
+bool restore_device_span(uint8_t* dst, const uint8_t* src, size_t bytes, std::string& error) {
+#if defined(__linux__) && defined(CUDART_VERSION) && !defined(STRATA_USE_HIP) && !defined(STRATA_HIP_GFX906) && !defined(STRATA_GPU_METAL) && !defined(STRATA_USE_SYCL)
+    static const bool enabled = [] {
+        const char* v = std::getenv("STRATA_PARK_RESTORE_STAGE");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    if (!enabled || bytes < 2 * kParkPiece || !dst || !src) return transfer(dst, src, bytes, error);
+
+    // One process-wide allocation across devices. A concurrent restore takes the direct path.
+    static std::mutex mu;
+    static uint8_t* stage = nullptr;
+    static bool disabled = false;
+    std::unique_lock<std::mutex> lock(mu, std::try_to_lock);
+    if (!lock || disabled) return transfer(dst, src, bytes, error);
+
+    cudaStream_t stream = nullptr;
+    cudaError_t e = conversation_detail::private_stream(stream);
+    if (e == cudaSuccess && !stage) {
+        void* allocation = nullptr;
+        e = cudaHostAlloc(&allocation, 2 * kParkPiece, cudaHostAllocPortable | cudaHostAllocWriteCombined);
+        if (e == cudaErrorMemoryAllocation) {
+            (void) cudaGetLastError();
+            disabled = true;
+            return transfer(dst, src, bytes, error);
+        }
+        if (e == cudaSuccess) stage = static_cast<uint8_t*>(allocation);
+    }
+
+    // Allocate the work list and start workers before any DMA can be pending.
+    constexpr size_t stripe = 256 << 10;
+    std::vector<HostCopySpan> jobs;
+    HostCopyPool* pool = nullptr;
+    if (e == cudaSuccess) {
+        try {
+            jobs.reserve(kParkPiece / stripe);
+            pool = &host_copy_pool();
+        } catch (const std::bad_alloc&) {
+            disabled = true;
+            return transfer(dst, src, bytes, error);
+        }
+    }
+    for (size_t at = 0; e == cudaSuccess && at < bytes; at += kParkPiece) {
+        const size_t n = std::min(kParkPiece, bytes - at);
+        uint8_t* buf = stage + at % (2 * kParkPiece);
+        jobs.clear();
+        for (size_t j = 0; j < n; j += stripe)
+            jobs.push_back({buf + j, src + at + j, std::min(stripe, n - j)});
+        pool->run(jobs);
+        // Wait after filling the alternate half. At most one upload is outstanding.
+        if (at) e = cudaStreamSynchronize(stream);
+        if (e == cudaSuccess) e = conversation_detail::copy_nonblocking(dst + at, buf, n, true);
+    }
+    if (e == cudaSuccess) e = cudaStreamSynchronize(stream);
+    if (e == cudaSuccess) return true;
+    disabled = true;   // The device may still be reading the stage. Never reuse or free it.
+    error = std::string("conversation snapshot staged restore: ") + cudaGetErrorString(e);
+    return false;
+#else
+    return transfer(dst, src, bytes, error);
+#endif
 }
 } // namespace
 
@@ -896,6 +972,8 @@ bool conversation_kv_restore(const ConversationKv& image, const QsaState& st, co
     }
     for (size_t i = 0; i < src.size(); ++i)
         if (!src[i]->visit(0, src[i]->size(), [&](const uint8_t* p, size_t n, size_t at) {
+                if (st.kv_mode == 0 && i < 4)
+                    return restore_device_span(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
                 return transfer(static_cast<uint8_t*>(dst[i]) + at, p, n, error);
             })) return false;
     if (src[4]->size() > 0 && !sync_e12_shadow_quantize(st, image.pooled_rows, false, error)) return false;

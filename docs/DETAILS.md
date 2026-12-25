@@ -1951,6 +1951,13 @@ The times below were measured by the author of the change (linxuhao, PR #3779) o
 | `STRATA_PARK_VRAM_MIB=N` (with `STRATA_PARK_ASYNC=1`) | A park also keeps the K/V in VRAM slots (64 MiB granules, up to N MiB, only while 1.5 GB stay free). Switching back restores it card-to-card. | second and later restores of a run 33-51 -> 7-13 ms; the first is not faster |
 | `STRATA_PARK_TRACE=1` | Diagnostic: the park's joins and timers on stderr. | - |
 
+On Linux CUDA, try `STRATA_PARK_RESTORE_STAGE=1` if switching back to a long conversation waits on K/V in RAM.
+For full device K/V restores, the CPU fills one buffer while the GPU reads the other. This also applies when
+a session file or a batch slot uses the same snapshot restore path. The process keeps 8 MiB of RAM pinned after
+first use and shares the `STRATA_PARK_COPY_THREADS` pool (8 threads including the caller by default).
+Leave it off if CPU time is tight. VRAM hits, shared or streamed K/V, segments under 8 MiB, a busy buffer and
+insufficient staging memory keep the usual copy path.
+
 An independent user (bitaccesscomau, one RTX 3090 on PCIe 3.0 x16) tried the `STRATA_CKPT_ASYNC=1` commit on its own on 0.2.6: the checkpoint save went from 73.2 to 62.4 ms, the first token of a short prompt came about 13 ms of 350 ms sooner (median of 4 pairs), and the answers were byte-identical. On a fast link the gain is small.
 
 The serve loop's `strata trace:` lines (`STRATA_TRACE`) now end with `@<ms>`, a steady-clock timestamp.
